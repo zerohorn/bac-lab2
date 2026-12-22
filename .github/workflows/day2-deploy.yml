@@ -1,0 +1,253 @@
+###############################################################################
+# GitHub Actions Workflow – Day-2 change (Cloud Control → Meraki)
+#
+# Deploys a merged change to data/ against the SAME Terraform state that
+# "Deploy Small Branch as Code" (pipeline.yml) created:
+#   • restores the newest Actions cache whose key starts with terraform-state-
+#     (pipeline.yml, destroy.yml and this workflow all save with that prefix)
+#   • falls back to the newest terraform-state artifact if the cache expired
+#   • refuses to run with no state, so it can never try to rebuild the branches
+#   • plans and applies in ONE job (no plan or state passed between jobs)
+#   • saves the new state back under the same prefix
+#   • never runs terraform destroy
+#
+# Trigger: a merge to main that touches data/ (the PR opened by cc-intake.yml),
+# or a manual run.
+###############################################################################
+
+name: Day-2 Change Deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "data/**"
+  workflow_dispatch:
+    inputs:
+      allow_destroy:
+        description: "Allow the plan to delete resources outright (replacements are always allowed)"
+        type: boolean
+        default: false
+
+# Same group as pipeline.yml and destroy.yml (both use github.ref), so only
+# one workflow writes the state at a time. A newer queued run replaces an older
+# queued one; it deploys the latest main, which includes both changes.
+concurrency:
+  group: ${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read          # artifact fallback for the state file
+
+env:
+  TF_VAR_meraki_api_key: ${{ secrets.MERAKI_API_KEY }}
+  TF_IN_AUTOMATION: "true"
+  MERAKI_API_KEY: ${{ secrets.MERAKI_API_KEY }}
+  MERAKI_DASHBOARD_API_KEY: ${{ secrets.MERAKI_API_KEY }}
+  CC_WEBHOOK_URL: ${{ secrets.CC_WEBHOOK_URL }}
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+jobs:
+  deploy:
+    name: Plan, apply and verify
+    runs-on: ubuntu-latest
+    container:
+      image: danischm/nac:0.1.6
+      options: --user root
+    timeout-minutes: 60
+    environment: unified-branch-network-as-code
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Load shared env vars
+        run: grep -v '^\s*#' .env | grep -v '^\s*$' >> "$GITHUB_ENV"
+
+      - name: Mark workspace as safe for git
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      # Squash-merged PRs from cc-intake.yml are titled "[CC-1234] … (#7)".
+      - name: Identify the Cloud Control change
+        env:
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+          SERVER: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+        run: |
+          first_line=$(printf '%s\n' "$COMMIT_MSG" | head -n 1)
+          change_id=$(printf '%s' "$first_line" | grep -oE '\[CC-[A-Za-z0-9._-]+\]' | head -n 1 | tr -d '[]' || true)
+          pr_number=$(printf '%s' "$first_line" | grep -oE '\(#[0-9]+\)$' | tr -dc '0-9' || true)
+          echo "CHANGE_ID=${change_id:-manual}" >> "$GITHUB_ENV"
+          if [ -n "$pr_number" ]; then echo "PR_URL=$SERVER/$REPO/pull/$pr_number" >> "$GITHUB_ENV"; fi
+          echo "Change: ${change_id:-manual}  PR: ${pr_number:-none}"
+
+      - name: Tell Cloud Control the deploy started
+        run: python3 scripts/cc_helpers.py notify deploy_started success "Merged to main; deploy running"
+
+      # ── State: same cache as pipeline.yml ───────────────────────────────
+      - name: Restore Terraform state cache
+        id: state-cache
+        if: vars.DRY_RUN != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            terraform.tfstate
+            terraform.tfstate.backup
+          key: terraform-state-${{ github.ref_name }}
+          restore-keys: |
+            terraform-state-
+
+      - name: Fall back to the newest state artifact
+        if: vars.DRY_RUN != 'true' && steps.state-cache.outputs.cache-matched-key == ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/cc_helpers.py fetch-state
+
+      - name: Refuse to run without deployed state
+        id: state-guard
+        if: vars.DRY_RUN != 'true'
+        run: |
+          echo "State source: ${{ steps.state-cache.outputs.cache-matched-key || 'artifact fallback' }}"
+          count=$(jq '[.resources[]? | select(.type | startswith("meraki_"))] | length' terraform.tfstate 2>/dev/null || echo 0)
+          echo "Meraki resources in state: $count"
+          if [ "$count" -eq 0 ]; then
+            echo "::error::State is missing or empty (destroyed lab?). Run 'Deploy Small Branch as Code' first."
+            exit 1
+          fi
+
+      # ── Plan ────────────────────────────────────────────────────────────
+      - name: Terraform init
+        if: vars.DRY_RUN != 'true'
+        run: |
+          rm -rf .terraform/modules
+          terraform get -update
+          terraform init -input=false
+
+      - name: Terraform plan
+        id: plan
+        if: vars.DRY_RUN != 'true'
+        run: |
+          set +e
+          terraform plan -input=false -detailed-exitcode -out=plan.tfplan
+          code=$?
+          set -e
+          if [ "$code" -eq 1 ]; then exit 1; fi
+          terraform show -json plan.tfplan > plan.json
+
+      - name: Summarise plan
+        id: summary
+        if: vars.DRY_RUN != 'true'
+        run: |
+          python3 scripts/cc_helpers.py plan-summary plan.json plan_summary.md
+          cat plan_summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Block outright deletes
+        if: vars.DRY_RUN != 'true' && steps.summary.outputs.pure_deletes != '0' && inputs.allow_destroy != true
+        run: |
+          echo "::error::The plan deletes ${{ steps.summary.outputs.pure_deletes }} resource(s) outright. A day-2 change from Cloud Control should not. Re-run manually with allow_destroy if this is intended."
+          exit 1
+
+      # ── Apply ───────────────────────────────────────────────────────────
+      - name: Terraform apply
+        id: apply
+        if: vars.DRY_RUN != 'true' && steps.summary.outputs.has_changes == 'true'
+        run: terraform apply -input=false -auto-approve plan.tfplan
+
+      # Save even after a failed apply: a partial apply still changes state.
+      - name: Save Terraform state to cache
+        if: always() && vars.DRY_RUN != 'true' && (steps.apply.outcome == 'success' || steps.apply.outcome == 'failure')
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            terraform.tfstate
+            terraform.tfstate.backup
+          key: terraform-state-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload Terraform state artifact
+        if: always() && vars.DRY_RUN != 'true' && (steps.apply.outcome == 'success' || steps.apply.outcome == 'failure')
+        uses: actions/upload-artifact@v5
+        with:
+          name: terraform-state
+          path: |
+            terraform.tfstate
+            terraform.tfstate.backup
+          retention-days: 90
+          overwrite: true
+
+      # ── Verify ──────────────────────────────────────────────────────────
+      - name: Idempotency check
+        id: idempotency
+        if: vars.DRY_RUN != 'true' && steps.apply.outcome == 'success'
+        run: |
+          set +e
+          terraform plan -input=false -detailed-exitcode -no-color > idempotency_plan.txt
+          code=$?
+          set -e
+          if [ "$code" -eq 2 ]; then
+            echo "::error::A second plan still shows changes."
+            cat idempotency_plan.txt
+            exit 1
+          fi
+          exit "$code"
+
+      - name: Integration tests (nac-test)
+        id: nactest
+        if: vars.DRY_RUN != 'true' && steps.apply.outcome == 'success'
+        run: |
+          echo "Waiting 60 seconds for Dashboard to settle..."
+          sleep 60
+          set -o pipefail
+          nac-test -d ./merged_configuration.nac.yaml -t ./tests/templates -o ./tests/results 2>&1 | tee test_output.txt
+
+      - name: Upload test results
+        if: always() && vars.DRY_RUN != 'true' && steps.nactest.outcome != 'skipped'
+        uses: actions/upload-artifact@v5
+        with:
+          name: day2-test-results
+          path: |
+            tests/results/*.html
+            tests/results/xunit.xml
+            test_output.txt
+          retention-days: 14
+
+      - name: Dry-run deploy summary
+        if: vars.DRY_RUN == 'true'
+        run: |
+          {
+            echo "### Dry-run mode (\`DRY_RUN=true\`)"
+            echo ""
+            echo "Merged to \`main\`. Terraform state restore, plan, apply and \`nac-test\` were skipped because no live Meraki lab is attached."
+            echo ""
+            echo '```'
+            git --no-pager show --stat HEAD
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ── Report back ─────────────────────────────────────────────────────
+      - name: Tell Cloud Control the result
+        if: always()
+        env:
+          DRY_RUN: ${{ vars.DRY_RUN }}
+          GUARD: ${{ steps.state-guard.outcome }}
+          PLAN: ${{ steps.plan.outcome }}
+          APPLY: ${{ steps.apply.outcome }}
+          IDEMPOTENCY: ${{ steps.idempotency.outcome }}
+          NACTEST: ${{ steps.nactest.outcome }}
+          HAS_CHANGES: ${{ steps.summary.outputs.has_changes }}
+          COUNTS: ${{ steps.summary.outputs.counts }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            python3 scripts/cc_helpers.py notify deployed success "Dry-run mode: merged to main; Meraki apply and nac-test skipped"
+          elif [ "$GUARD" != "success" ]; then
+            python3 scripts/cc_helpers.py notify deploy_failed failure "No deployed state found; nothing was changed"
+          elif [ "$PLAN" != "success" ]; then
+            python3 scripts/cc_helpers.py notify deploy_failed failure "Terraform plan failed; nothing was changed"
+          elif [ "$HAS_CHANGES" = "false" ]; then
+            python3 scripts/cc_helpers.py notify deployed success "No changes needed"
+          elif [ "$APPLY" != "success" ]; then
+            python3 scripts/cc_helpers.py notify deploy_failed failure "Apply failed or was blocked ($COUNTS)"
+          elif [ "$IDEMPOTENCY" != "success" ] || [ "$NACTEST" != "success" ]; then
+            python3 scripts/cc_helpers.py notify test_failed failure "Applied ($COUNTS) but verification failed"
+          else
+            python3 scripts/cc_helpers.py notify deployed success "Applied: $COUNTS; nac-test passed"
+          fi

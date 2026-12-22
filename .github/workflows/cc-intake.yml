@@ -1,0 +1,231 @@
+###############################################################################
+# GitHub Actions Workflow – Cloud Control intake
+#
+# Cloud Control (WF1) sends a change request as a repository_dispatch event:
+#   POST /repos/zerohorn/bac-lab2/dispatches
+#   {"event_type": "nac-change", "client_payload": { ...intent... }}
+#
+# This workflow turns the intent into a YAML edit, validates it, plans it
+# against the deployed state (read-only) and opens a pull request. Nothing
+# reaches Meraki until someone approves and merges the PR; the merge triggers
+# day2-deploy.yml.
+#
+# Repo setting required: Settings → Actions → General →
+#   "Allow GitHub Actions to create and approve pull requests"
+###############################################################################
+
+name: Cloud Control Intake
+
+on:
+  repository_dispatch:
+    types: [nac-change]
+  workflow_dispatch:
+    inputs:
+      payload:
+        description: 'Intent JSON, same shape as the Cloud Control client_payload'
+        required: true
+        type: string
+
+concurrency:
+  group: cc-intake
+  cancel-in-progress: false
+
+permissions:
+  contents: write        # push the cc/<change_id> branch
+  pull-requests: write   # open the PR
+  actions: read          # artifact fallback for the state file
+
+env:
+  TF_VAR_meraki_api_key: ${{ secrets.MERAKI_API_KEY }}
+  TF_IN_AUTOMATION: "true"
+  MERAKI_API_KEY: ${{ secrets.MERAKI_API_KEY }}
+  MERAKI_DASHBOARD_API_KEY: ${{ secrets.MERAKI_API_KEY }}
+  CC_WEBHOOK_URL: ${{ secrets.CC_WEBHOOK_URL }}
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+jobs:
+  intake:
+    name: Render, validate, plan, open PR
+    runs-on: ubuntu-latest
+    container:
+      image: danischm/nac:0.1.6
+      options: --user root
+    timeout-minutes: 30
+    environment: unified-branch-network-as-code
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Load shared env vars
+        run: grep -v '^\s*#' .env | grep -v '^\s*$' >> "$GITHUB_ENV"
+
+      - name: Configure git
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      # The payload is untrusted input: it only ever travels through env vars
+      # and files, never straight into a script.
+      - name: Save the request
+        env:
+          DISPATCH_PAYLOAD: ${{ toJSON(github.event.client_payload) }}
+          MANUAL_PAYLOAD: ${{ inputs.payload }}
+        run: |
+          python3 - <<'EOF'
+          import json, os
+          raw = os.environ.get("MANUAL_PAYLOAD") or os.environ.get("DISPATCH_PAYLOAD") or "null"
+          try:
+              data = json.loads(raw)
+          except json.JSONDecodeError as exc:
+              data = {"_parse_error": str(exc)}
+          with open("intent.json", "w") as fh:
+              json.dump(data, fh, indent=2)
+          cid = str(data.get("change_id", "unknown")) if isinstance(data, dict) else "unknown"
+          with open(os.environ["GITHUB_ENV"], "a") as fh:
+              fh.write("CHANGE_ID=" + "".join(c for c in cid if c.isalnum() or c in "-._")[:64] + "\n")
+          EOF
+          cat intent.json
+
+      - name: Install renderer dependency
+        run: |
+          python3 -c "import ruamel.yaml" 2>/dev/null \
+            || python3 -m pip install --quiet ruamel.yaml \
+            || python3 -m pip install --quiet --break-system-packages ruamel.yaml
+
+      - name: Render the change into the data model
+        id: render
+        run: python3 scripts/render_intent.py --intent intent.json --body-file pr_body.md
+
+      - name: Show the diff
+        run: git --no-pager diff --stat && git --no-pager diff
+
+      # ── Validate (same checks as pipeline.yml) ──────────────────────────
+      - name: Generate merged configuration
+        env:
+          TF_VAR_meraki_api_key: ${{ secrets.MERAKI_API_KEY || (vars.DRY_RUN == 'true' && 'dry-run-placeholder' || '') }}
+        run: |
+          terraform init -input=false
+          terraform apply -auto-approve -input=false -target='module.meraki.module.model.local_sensitive_file.model[0]'
+          test -f merged_configuration.nac.yaml
+
+      - name: NAC validate
+        run: |
+          nac-validate ./merged_configuration.nac.yaml | tee validate_output.txt
+          if grep -q "ERROR" validate_output.txt; then
+            cp validate_output.txt rejection.txt
+            exit 1
+          fi
+          # The targeted apply above wrote a throwaway local state; drop it so
+          # it can't be mistaken for the deployed state below.
+          rm -f terraform.tfstate terraform.tfstate.backup
+
+      # ── Plan against the deployed state (read-only: state is not saved) ─
+      - name: Restore Terraform state cache
+        id: state-cache
+        if: vars.DRY_RUN != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            terraform.tfstate
+            terraform.tfstate.backup
+          key: terraform-state-${{ github.ref_name }}
+          restore-keys: |
+            terraform-state-
+
+      - name: Fall back to the newest state artifact
+        if: vars.DRY_RUN != 'true' && steps.state-cache.outputs.cache-matched-key == ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/cc_helpers.py fetch-state
+
+      - name: Refuse to plan without deployed state
+        if: vars.DRY_RUN != 'true'
+        run: |
+          count=$(jq '[.resources[]? | select(.type | startswith("meraki_"))] | length' terraform.tfstate 2>/dev/null || echo 0)
+          echo "Meraki resources in state: $count"
+          if [ "$count" -eq 0 ]; then
+            echo "No deployed state found. Run 'Deploy Small Branch as Code' first." > rejection.txt
+            exit 1
+          fi
+
+      - name: Terraform plan
+        if: vars.DRY_RUN != 'true'
+        run: |
+          rm -rf .terraform/modules
+          terraform get -update
+          terraform init -input=false
+          set +e
+          terraform plan -input=false -lock=false -detailed-exitcode -out=plan.tfplan
+          code=$?
+          set -e
+          if [ "$code" -eq 1 ]; then
+            echo "Terraform plan failed; see the workflow run." > rejection.txt
+            exit 1
+          fi
+          terraform show -json plan.tfplan > plan.json
+
+      - name: Summarise plan
+        id: summary
+        if: vars.DRY_RUN != 'true'
+        run: |
+          python3 scripts/cc_helpers.py plan-summary plan.json plan_summary.md
+          {
+            echo ""
+            cat plan_summary.md
+            echo ""
+            echo "Approving and **squash-merging** this PR deploys it to Meraki via *Day-2 Change Deploy*."
+            echo "Request run: $RUN_URL"
+          } >> pr_body.md
+          cat plan_summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Summarise plan (dry run)
+        id: summary-dry-run
+        if: vars.DRY_RUN == 'true'
+        run: |
+          {
+            echo ""
+            echo "### Terraform plan (dry-run mode)"
+            echo ""
+            echo "\`DRY_RUN=true\` is set on this repository. \`render_intent.py\` and \`nac-validate\` passed; Terraform plan against Meraki was skipped."
+            echo ""
+            echo "Approving and **squash-merging** this PR triggers *Day-2 Change Deploy* in dry-run mode (Meraki apply skipped, Cloud Control callbacks still fire)."
+            echo "Request run: $RUN_URL"
+          } >> pr_body.md
+          echo "### Dry-run mode: Terraform plan skipped (nac-validate passed)" >> "$GITHUB_STEP_SUMMARY"
+          echo "counts=dry-run (Meraki plan skipped)" >> "$GITHUB_OUTPUT"
+
+      # ── Open the PR ─────────────────────────────────────────────────────
+      - name: Push branch
+        env:
+          GIT_BRANCH: ${{ steps.render.outputs.git_branch }}
+          TITLE: ${{ steps.render.outputs.title }}
+        run: |
+          git checkout -b "$GIT_BRANCH"
+          git add data/
+          git commit -m "$TITLE" -m "Requested from Cisco Cloud Control. Run: $RUN_URL"
+          git push --force origin "$GIT_BRANCH"
+
+      - name: Open pull request
+        id: pr
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GIT_BRANCH: ${{ steps.render.outputs.git_branch }}
+          TITLE: ${{ steps.render.outputs.title }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: python3 scripts/cc_helpers.py open-pr "$GIT_BRANCH" "$BASE" "$TITLE" pr_body.md
+
+      # ── Report back ─────────────────────────────────────────────────────
+      - name: Tell Cloud Control the PR is open
+        env:
+          PR_URL: ${{ steps.pr.outputs.pr_url }}
+          COUNTS: ${{ steps.summary.outputs.counts || steps.summary-dry-run.outputs.counts }}
+        run: |
+          python3 scripts/cc_helpers.py notify pr_opened success "Waiting for approval. Plan: $COUNTS"
+
+      - name: Tell Cloud Control the request was rejected
+        if: failure()
+        run: |
+          reason="Intake failed; see the workflow run."
+          if [ -f rejection.txt ]; then reason=$(head -c 800 rejection.txt); fi
+          python3 scripts/cc_helpers.py notify intake_rejected failure "$reason"
